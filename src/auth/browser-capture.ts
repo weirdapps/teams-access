@@ -17,6 +17,10 @@ import {
 } from './msal-harvest';
 import { ExitCode, ExitWithCode } from '../util/exit-codes';
 import { awaitWithin } from './nav-budget';
+import { captureDeadline, gotoRoot, type CaptureDeadline } from './root-nav';
+
+// The root navigation's own budget; the login timeout still bounds the capture.
+const ROOT_NAV_TIMEOUT_MS = 60000;
 
 /** The cache harvest's own skew when no floor is set: drop only tokens already dying. */
 const DEFAULT_HARVEST_SKEW_S = 120;
@@ -382,6 +386,7 @@ async function clickAppRailForGraph(page: {
 export async function captureSession(opts: CaptureOptions): Promise<Session> {
   const { chromium } = await import('playwright');
   let context: BrowserContext | undefined;
+  let captureLimit: CaptureDeadline<CapturedTokenInfo> | undefined;
   // Track distinct audiences seen so we can give a useful diagnostic on timeout.
   const audiencesSeen = new Map<string, number>();
   // Dedup stderr lines by (method+host+path+audience) so output stays readable
@@ -481,28 +486,25 @@ export async function captureSession(opts: CaptureOptions): Promise<Session> {
     // to be the "primary" — it's just one of N tokens in session.tokens.
     // Hoisted so the MSAL-cache harvest below can settle this promise too. The
     // network listener is no longer the only way a login can succeed.
-    let resolveCaptured: ((v: CapturedTokenInfo) => void) | undefined;
-    let captureTimer: ReturnType<typeof setTimeout> | undefined;
+    // Observed at creation and cancelled in `finally`, so a capture that fails
+    // before `await captured` can never fire it later as an unhandled rejection.
+    captureLimit = captureDeadline<CapturedTokenInfo>(opts.loginTimeoutMs, () => {
+      const summary = Array.from(audiencesSeen.entries())
+        .map(([aud, n]) => `  ${aud} (×${n})`)
+        .join('\n');
+      return new ExitWithCode(ExitCode.AuthRequired, {
+        code: 'auth_required',
+        message:
+          `Login window timed out after ${opts.loginTimeoutMs}ms with no Bearer captured. ` +
+          `Distinct audiences seen during the wait:\n${summary || '  (none)'}\n` +
+          `If you see no audiences, the page hasn't loaded yet — increase --login-timeout.`,
+        audiencesSeen: Object.fromEntries(audiencesSeen.entries()),
+      });
+    });
+    const resolveCaptured = captureLimit.resolve;
+    const captured = captureLimit.promise;
 
-    const captured = new Promise<CapturedTokenInfo>((resolve, reject) => {
-      resolveCaptured = resolve;
-      const timer = setTimeout(() => {
-        const summary = Array.from(audiencesSeen.entries())
-          .map(([aud, n]) => `  ${aud} (×${n})`)
-          .join('\n');
-        reject(
-          new ExitWithCode(ExitCode.AuthRequired, {
-            code: 'auth_required',
-            message:
-              `Login window timed out after ${opts.loginTimeoutMs}ms with no Bearer captured. ` +
-              `Distinct audiences seen during the wait:\n${summary || '  (none)'}\n` +
-              `If you see no audiences, the page hasn't loaded yet — increase --login-timeout.`,
-            audiencesSeen: Object.fromEntries(audiencesSeen.entries()),
-          }),
-        );
-      }, opts.loginTimeoutMs);
-      captureTimer = timer;
-
+    {
       context!.on('request', (req) => {
         // Diagnostic log for every Bearer (regardless of audience).
         const log = inspectBearerForLog(req);
@@ -612,8 +614,7 @@ export async function captureSession(opts: CaptureOptions): Promise<Session> {
               `[accepted] aud=${graphAud} (preferred Graph over ${info.aud}) scp=${t.scp ?? '(none)'}\n`,
             );
             primaryResolved = true;
-            clearTimeout(timer);
-            resolve({
+            resolveCaptured({
               bearerToken: t.token,
               upn: info.upn,
               oid: info.oid,
@@ -627,12 +628,11 @@ export async function captureSession(opts: CaptureOptions): Promise<Session> {
               `[accepted] aud=${info.aud} appid=${info.appid} scp=${info.scp ?? '(none)'}\n`,
             );
             primaryResolved = true;
-            clearTimeout(timer);
-            resolve(info);
+            resolveCaptured(info);
           }
         }
       });
-    });
+    }
 
     mergeHarvest = (batch) => {
       const fresh: string[] = [];
@@ -659,13 +659,12 @@ export async function captureSession(opts: CaptureOptions): Promise<Session> {
       // Settle the login on the cache when the wire produced nothing, which is
       // the normal case on an MCAS tenant. Prefer Graph as the primary token so
       // the resulting session matches what the network path used to produce.
-      if (primaryResolved || !resolveCaptured) return;
+      if (primaryResolved) return;
       const graph =
         Array.from(tokensByAud.values()).find((t) => isGraphAudience(t.aud)) ??
         Array.from(tokensByAud.values())[0];
       if (!graph) return;
       primaryResolved = true;
-      if (captureTimer) clearTimeout(captureTimer);
       let claims: Record<string, unknown> = {};
       try {
         claims = decodeJwt(graph.token) as Record<string, unknown>;
@@ -690,7 +689,9 @@ export async function captureSession(opts: CaptureOptions): Promise<Session> {
     // the life it had left, never the token.
     const evictedOn = (where: string) =>
       opts.evictBelowTtlS ? reportEvictions(page, where) : Promise.resolve();
-    await page.goto(TEAMS_ROOT);
+    // domcontentloaded, and a slow load is not fatal: the Teams SPA's `load`
+    // event can take over 30s on a busy Mac while bearers already flow.
+    await gotoRoot(page, TEAMS_ROOT, ROOT_NAV_TIMEOUT_MS);
     await evictedOn(TEAMS_ROOT);
 
     // For an interactive login, go to the MCAS origin instead of the canonical
@@ -1144,6 +1145,7 @@ export async function captureSession(opts: CaptureOptions): Promise<Session> {
     writeSession(session);
     return session;
   } finally {
+    captureLimit?.cancel();
     if (context) await context.close();
   }
 }
